@@ -6186,6 +6186,8 @@ static int kvm_get_reg_list(struct kvm_vcpu *vcpu,
 	return 0;
 }
 
+#define KVM_SET_EPT_HOOK _IOW(KVMIO, 0xf0, __u64)
+
 long kvm_arch_vcpu_ioctl(struct file *filp,
 			 unsigned int ioctl, unsigned long arg)
 {
@@ -6204,6 +6206,30 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
 
 	u.buffer = NULL;
 	switch (ioctl) {
+	case KVM_SET_EPT_HOOK:{
+		__u64 gva;
+		gpa_t target_cr3, gpa;
+		u64 *epte_ptr;
+
+		if (copy_from_user(&gva, argp, sizeof(gva)))
+			return -EFAULT;
+
+		target_cr3 = vcpu->arch.target_cr3;
+		if (target_cr3 == 0) return -EAGAIN;
+
+		gpa = translate_gva_to_gpa_custom(vcpu->kvm, target_cr3, gva);
+		if (gpa == 0) return -EFAULT;
+
+		epte_ptr = get_ept_pte(vcpu, gpa);
+		if (!epte_ptr) return -EFAULT;
+
+		*epte_ptr &= ~0x4ull; 
+		kvm_make_request(KVM_REQ_TLB_FLUSH, vcpu);
+		
+		pr_info("KVM: EPT Hook SET at GPA 0x%llx\n", gpa);
+		return 0;
+	}
+
 	case KVM_GET_LAPIC: {
 		r = -EINVAL;
 		if (!lapic_in_kernel(vcpu))
@@ -10385,6 +10411,25 @@ int ____kvm_emulate_hypercall(struct kvm_vcpu *vcpu, int cpl,
 	unsigned long ret;
 	unsigned long nr = kvm_rax_read(vcpu);
 	unsigned long a0 = kvm_rbx_read(vcpu);
+
+//new 
+    if (nr == 0x1337) {
+		pr_info("KVM: Captured CR3 0x%lx from Guest\n", a0);
+        vcpu->arch.target_cr3 = a0;
+        
+        pr_info("KVM: vCPU sleeping. Switch to GDB and press Ctrl+C now!\n");
+
+        /* * Put the vCPU thread to sleep. It will sit here frozen until 
+         * a signal (like a GDB interrupt) hits the QEMU process.
+         */
+        while (!signal_pending(current)) {
+            set_current_state(TASK_INTERRUPTIBLE);
+            schedule();
+        }
+        set_current_state(TASK_RUNNING);
+        return 1;
+    }
+
 	unsigned long a1 = kvm_rcx_read(vcpu);
 	unsigned long a2 = kvm_rdx_read(vcpu);
 	unsigned long a3 = kvm_rsi_read(vcpu);

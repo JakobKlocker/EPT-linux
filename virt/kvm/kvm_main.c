@@ -5166,6 +5166,90 @@ do {										\
 		     sizeof_field(struct kvm_userspace_memory_region2, field));	\
 } while (0)
 
+gpa_t translate_gva_to_gpa_custom(struct kvm *kvm, gpa_t target_cr3, gva_t gva) {
+    u64 pte;
+    // CR3 contains the physical address of the PML4 table (strip off flags)
+    gpa_t physical_base = target_cr3 & 0x000ffffffffff000ULL; 
+
+    // 1. PML4 (Page Map Level 4)
+    int pml4_idx = (gva >> 39) & 0x1ff;
+    if (kvm_read_guest(kvm, physical_base + (pml4_idx * 8), &pte, sizeof(pte))) 
+        return 0; // Read failed
+    if (!(pte & 1)) return 0; // Present bit (Bit 0) is 0
+
+    // 2. PDPT (Page Directory Pointer Table)
+    physical_base = pte & 0x000ffffffffff000ULL;
+    int pdpt_idx = (gva >> 30) & 0x1ff;
+    if (kvm_read_guest(kvm, physical_base + (pdpt_idx * 8), &pte, sizeof(pte))) 
+        return 0;
+    if (!(pte & 1)) return 0;
+    
+    // Check for 1GB Large Page (Bit 7)
+    if (pte & 0x80) {
+        return (pte & 0x000fffffc0000000ULL) + (gva & 0x3fffffff);
+    }
+
+    // 3. PD (Page Directory)
+    physical_base = pte & 0x000ffffffffff000ULL;
+    int pd_idx = (gva >> 21) & 0x1ff;
+    if (kvm_read_guest(kvm, physical_base + (pd_idx * 8), &pte, sizeof(pte))) 
+        return 0;
+    if (!(pte & 1)) return 0;
+
+    // Check for 2MB Large Page (Bit 7)
+    if (pte & 0x80) {
+        return (pte & 0x000fffffffe00000ULL) + (gva & 0x1fffff);
+    }
+
+    // 4. PT (Page Table)
+    physical_base = pte & 0x000ffffffffff000ULL;
+    int pt_idx = (gva >> 12) & 0x1ff;
+    if (kvm_read_guest(kvm, physical_base + (pt_idx * 8), &pte, sizeof(pte))) 
+        return 0;
+    if (!(pte & 1)) return 0;
+
+    // 5. Final Calculation: Combine Page Base Address + 12-bit Page Offset
+    return (pte & 0x000ffffffffff000ULL) + (gva & 0xfff);
+}
+
+u64* get_ept_pte(struct kvm_vcpu *vcpu, gpa_t gpa) {
+    u64 *pt;
+    
+    // 1. Get the physical address of the EPT root (EPTP) from KVM's MMU
+    hpa_t eptp_hpa = vcpu->arch.mmu->root.hpa; 
+    
+    if (!VALID_PAGE(eptp_hpa)) {
+        pr_err("KVM: Invalid EPT root!\n");
+        return NULL;
+    }
+
+    // 2. PML4 (Level 4)
+    pt = __va(eptp_hpa & PAGE_MASK);
+    u64 pml4e = pt[(gpa >> 39) & 0x1ff];
+    if (!(pml4e & 7)) return NULL; // Not present (R=1, W=2, X=4)
+
+    // 3. PDPT (Level 3)
+    pt = __va(pml4e & PAGE_MASK);
+    u64 pdpte = pt[(gpa >> 30) & 0x1ff];
+    if (!(pdpte & 7)) return NULL;
+    
+    // Check if this is a 1GB Hugepage
+    if (pdpte & (1ULL << 7)) return &pt[(gpa >> 30) & 0x1ff]; 
+
+    // 4. PD (Level 2)
+    pt = __va(pdpte & PAGE_MASK);
+    u64 pde = pt[(gpa >> 21) & 0x1ff];
+    if (!(pde & 7)) return NULL;
+    
+    // Check if this is a 2MB Hugepage
+    if (pde & (1ULL << 7)) return &pt[(gpa >> 21) & 0x1ff]; 
+
+    // 5. PT (Level 1)
+    pt = __va(pde & PAGE_MASK);
+    return &pt[(gpa >> 12) & 0x1ff]; // Return the pointer to the actual PTE!
+}
+
+
 static long kvm_vm_ioctl(struct file *filp,
 			   unsigned int ioctl, unsigned long arg)
 {

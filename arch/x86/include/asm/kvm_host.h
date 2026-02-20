@@ -798,6 +798,8 @@ struct kvm_vcpu_arch {
 	 * rip and regs accesses must go through
 	 * kvm_{register,rip}_{read,write} functions.
 	 */
+	//new
+	unsigned long target_cr3;
 	unsigned long regs[NR_VCPU_REGS];
 	u32 regs_avail;
 	u32 regs_dirty;
@@ -2391,6 +2393,9 @@ enum {
 # define kvm_memslots_for_spte_role(kvm, role) __kvm_memslots(kvm, 0)
 #endif
 
+//new 
+gpa_t translate_gva_to_gpa_custom(struct kvm *kvm, gpa_t target_cr3, gva_t gva);
+u64* get_ept_pte(struct kvm_vcpu *vcpu, gpa_t gpa);
 int kvm_cpu_has_injectable_intr(struct kvm_vcpu *v);
 int kvm_cpu_has_interrupt(struct kvm_vcpu *vcpu);
 int kvm_cpu_has_extint(struct kvm_vcpu *v);
