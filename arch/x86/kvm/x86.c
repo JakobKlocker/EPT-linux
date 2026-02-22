@@ -6187,6 +6187,39 @@ static int kvm_get_reg_list(struct kvm_vcpu *vcpu,
 }
 
 #define KVM_SET_EPT_HOOK _IOW(KVMIO, 0xf0, __u64)
+#define STATUS_PENDING_PT_HOOK (1ULL << 63)
+gpa_t stealth_trapped_pt_gpa = 0;
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(stealth_trapped_pt_gpa);
+
+#include "mmu.h"
+
+void ept_write_protect_gpa(struct kvm *kvm, gpa_t gpa) {
+    gfn_t gfn = gpa >> PAGE_SHIFT;
+
+    pr_info("KVM_DEBUG: Preparing to zap PT at GPA 0x%llx\n", gpa);
+
+    kvm_zap_gfn_range(kvm, gfn, gfn + 1);
+    
+    pr_info("KVM_DEBUG: GPA 0x%llx has been successfully ZAPPED!\n", gpa);
+}
+
+int apply_stealth_hook_to_gva(struct kvm_vcpu *vcpu, gva_t gva) {
+    gpa_t gpa = translate_gva_to_gpa_custom(vcpu->kvm, vcpu->arch.target_cr3, gva);
+
+    if (gpa == 0 || (gpa & STATUS_PENDING_PT_HOOK)) {
+        return -EAGAIN; // Just tell the caller it's not ready
+    }
+
+    u64 *epte = get_ept_pte(vcpu, gpa);
+    if (epte) {
+        *epte &= ~0x4ull; 
+        kvm_make_request(KVM_REQ_TLB_FLUSH, vcpu);
+        return 0;
+    }
+    return -EFAULT;
+}
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(apply_stealth_hook_to_gva);
+EXPORT_SYMBOL_FOR_KVM_INTERNAL(get_ept_pte);
 
 long kvm_arch_vcpu_ioctl(struct file *filp,
 			 unsigned int ioctl, unsigned long arg)
@@ -6207,27 +6240,69 @@ long kvm_arch_vcpu_ioctl(struct file *filp,
 	u.buffer = NULL;
 	switch (ioctl) {
 	case KVM_SET_EPT_HOOK:{
+		pr_info("KVM_DEBUG: Entered IOCTL handler\n");
+		r = 0;
 		__u64 gva;
 		gpa_t target_cr3, gpa;
 		u64 *epte_ptr;
+		struct kvm *kvm = vcpu->kvm;
 
-		if (copy_from_user(&gva, argp, sizeof(gva)))
-			return -EFAULT;
+		if (copy_from_user(&gva, argp, sizeof(gva))){
+			pr_info("KVM_DEBUG: copy_from_user failed!\n");
+			r = -EFAULT;
+			break;
+		}
+
+		vcpu->arch.trapped_target_gva = gva;
+		if (!vcpu || !vcpu->arch.mmu) {
+			pr_err("KVM_DEBUG: MMU not initialized for this vCPU!\n");
+			r =  -EAGAIN;
+			break;
+		}
 
 		target_cr3 = vcpu->arch.target_cr3;
-		if (target_cr3 == 0) return -EAGAIN;
+		if (target_cr3 == 0){
+			pr_info("KVM_DEBUG: target_cr3 is 0, cannot set EPT hook!\n");
+			r = -EAGAIN;
+			break;
+		}
 
-		gpa = translate_gva_to_gpa_custom(vcpu->kvm, target_cr3, gva);
-		if (gpa == 0) return -EFAULT;
+		gpa_t result = translate_gva_to_gpa_custom(kvm, target_cr3, gva);
 
-		epte_ptr = get_ept_pte(vcpu, gpa);
-		if (!epte_ptr) return -EFAULT;
+		if (result == 0) {
+			pr_err("KVM_DEBUG: Translation suffered a hard failure.\n");
+			r = -EFAULT;
+			break;
+		}
+
+		if (result & STATUS_PENDING_PT_HOOK) {
+        gpa_t pt_gpa = result & ~STATUS_PENDING_PT_HOOK;
+        
+        pr_info("KVM_DEBUG: Page not present. Deferring hook to PT at 0x%llx\n", pt_gpa);
+		stealth_trapped_pt_gpa = pt_gpa;
+		ept_write_protect_gpa(kvm, pt_gpa);
+        
+        r = 0;
+        break;
+    }
+	gpa = result;
+	epte_ptr = get_ept_pte(vcpu, gpa);
+
+    if (!epte_ptr) {
+        pr_info("KVM_DEBUG: GPA 0x%llx exists in Guest, but not in EPT. Trapping first execution...\n", gpa);
+        stealth_trapped_pt_gpa = gpa & PAGE_MASK; 
+        ept_write_protect_gpa(kvm, stealth_trapped_pt_gpa);
+        
+        r = 0;
+        break;
+    }
 
 		*epte_ptr &= ~0x4ull; 
 		kvm_make_request(KVM_REQ_TLB_FLUSH, vcpu);
 		
 		pr_info("KVM: EPT Hook SET at GPA 0x%llx\n", gpa);
-		return 0;
+		r = 0;
+		break;
 	}
 
 	case KVM_GET_LAPIC: {

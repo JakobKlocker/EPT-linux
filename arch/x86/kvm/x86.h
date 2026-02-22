@@ -764,3 +764,6 @@ static inline bool kvm_is_valid_u_s_cet(struct kvm_vcpu *vcpu, u64 data)
 	return true;
 }
 #endif
+
+void ept_write_protect_gpa(struct kvm *kvm, gpa_t gpa);
+int apply_stealth_hook_to_gva(struct kvm_vcpu *vcpu, gva_t gva);

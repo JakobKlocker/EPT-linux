@@ -800,6 +800,8 @@ struct kvm_vcpu_arch {
 	 */
 	//new
 	unsigned long target_cr3;
+	gva_t trapped_target_gva;
+    bool is_stepping_over;
 	unsigned long regs[NR_VCPU_REGS];
 	u32 regs_avail;
 	u32 regs_dirty;

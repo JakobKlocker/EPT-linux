@@ -6032,10 +6032,54 @@ static int handle_task_switch(struct kvm_vcpu *vcpu)
 			       reason, has_error_code, error_code);
 }
 
+extern gpa_t stealth_trapped_pt_gpa;
+
 static int handle_ept_violation(struct kvm_vcpu *vcpu)
 {
+
 	unsigned long exit_qualification = vmx_get_exit_qual(vcpu);
-	gpa_t gpa;
+    gpa_t gpa = vmcs_read64(GUEST_PHYSICAL_ADDRESS);
+    gpa_t page_base_gpa = gpa & PAGE_MASK; 
+    unsigned long rip = kvm_rip_read(vcpu);
+
+    if (stealth_trapped_pt_gpa != 0 && (page_base_gpa >> 20) == (stealth_trapped_pt_gpa >> 20)) {
+        pr_info("KVM_DEBUG: AMBUSH SPRUNG! Leveling up to MTF...\n");
+        stealth_trapped_pt_gpa = 0;
+        vmcs_write32(CPU_BASED_VM_EXEC_CONTROL, 
+                     vmcs_read32(CPU_BASED_VM_EXEC_CONTROL) | CPU_BASED_MONITOR_TRAP_FLAG);
+        return 1; 
+    }
+
+	if (exit_qualification & 0x4) { 
+
+        if (vcpu->arch.trapped_target_gva == 0 || rip < 0x100000) {
+            return kvm_mmu_page_fault(vcpu, gpa, exit_qualification, NULL, 0);
+        }
+
+		if ((rip & ~0xfff) == (vcpu->arch.trapped_target_gva & ~0xfff)) {
+            
+            pr_info("KVM_DEBUG: EXECUTION DETECTED ON TARGET PAGE! RIP: 0x%lx\n", rip);
+            
+            if (rip >= (vcpu->arch.trapped_target_gva - 0x100) && 
+                rip <= (vcpu->arch.trapped_target_gva + 0x100)) {
+                
+                pr_info("KVM_DEBUG: >>> FUZZY HIT! Stopping at 0x%lx <<<\n", rip);
+                vcpu->run->exit_reason = KVM_EXIT_DEBUG;
+                return 0; 
+            }
+        }
+
+        u64 *epte = get_ept_pte(vcpu, gpa);
+        if (epte) *epte |= 0x7ull;
+        kvm_make_request(KVM_REQ_TLB_FLUSH, vcpu);
+
+        vmcs_write32(CPU_BASED_VM_EXEC_CONTROL, 
+                     vmcs_read32(CPU_BASED_VM_EXEC_CONTROL) | CPU_BASED_MONITOR_TRAP_FLAG);
+        
+        vcpu->arch.is_stepping_over = true;
+        return 1;
+
+    }
 
 	/*
 	 * EPT violation happened while executing iret from NMI,
@@ -6774,6 +6818,10 @@ void dump_vmcs(struct kvm_vcpu *vcpu)
 	}
 }
 
+#ifndef CPU_BASED_MONITOR_TRAP_FLAG
+#define CPU_BASED_MONITOR_TRAP_FLAG 0x08000000
+#endif
+
 /*
  * The guest has exited.  See if we can fix it or if we need userspace
  * assistance.
@@ -6899,8 +6947,25 @@ static int __vmx_handle_exit(struct kvm_vcpu *vcpu, fastpath_t exit_fastpath)
 		}
 	}
 
-	if (exit_fastpath != EXIT_FASTPATH_NONE)
+	if (exit_fastpath != EXIT_FASTPATH_NONE){
 		return 1;
+	}
+
+	if (exit_reason.basic == EXIT_REASON_MONITOR_TRAP_FLAG) {
+    vmcs_write32(CPU_BASED_VM_EXEC_CONTROL, 
+                 vmcs_read32(CPU_BASED_VM_EXEC_CONTROL) & ~CPU_BASED_MONITOR_TRAP_FLAG);
+
+    int res = apply_stealth_hook_to_gva(vcpu, vcpu->arch.trapped_target_gva);
+    
+    if (res == 0) {
+        pr_info("KVM_DEBUG: SUCCESS! Hook applied after MTF step.\n");
+    } else {
+        pr_info("KVM_DEBUG: Page still missing after step. Letting guest proceed...\n");
+    }
+
+    return 1;
+}
+
 
 	if (exit_reason.basic >= kvm_vmx_max_exit_handlers)
 		goto unexpected_vmexit;
